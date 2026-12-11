@@ -21,6 +21,7 @@ A Herdr mod that opens a file in its own tab, as large as a terminal. Depending 
   | 5 other binaries | pdf, docx, xlsx, pptx, zip, mp4 | no | no | no | yes |
   An unknown extension is read: text goes to group 3, a NUL byte or unreadable bytes (for example Latin-1) to group 5.
 - The viewer opens in the last mode picked for that extension (Raw or Render). Edit is never remembered, so a file always opens read-only.
+- While a text file is open, read it from its source machine every 3 seconds. Raw, Render and a clean Edit buffer follow changes. Keep divergent unsaved edits and offer the conflict choices below. If the source already matches the edits, mark the buffer clean.
 - Shortcuts while a viewer has focus: ⌘E edit, ⌘R switch Raw and Render, ⌘S save, ⌘O open in the default app. They come from `keys.json` and apply only to this mod.
 - Images zoom with a trackpad pinch or the toolbar, from 5% to 800%. There are no zoom keys, because Herdr keeps ⌘=, ⌘− and ⌘0 for zooming the whole app. A small image stays centred; a large one scrolls to every edge.
 - ⋯ holds Open in default app, Show in Finder, Save (while editing) and Close. Show in Finder is local only.

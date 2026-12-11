@@ -4,6 +4,8 @@ A [Herdr](https://herdr.dev) mod that opens a file in its own tab: raw, rendered
 
 It pairs with [herdr-file-explorer](https://github.com/wiraperdana/herdr-file-explorer), whose file clicks open here. Both come together, already arranged, in the [herdr-personalos](https://github.com/wiraperdana/herdr-personalos) layout.
 
+Open text files refresh every three seconds, including files on another Herdr machine. If you have unsaved edits and the versions differ, the viewer keeps your buffer and offers to reload the file or save your version as a conflict copy.
+
 ## Install
 
 Ask the agent inside Herdr to add `herdr.dev/mods/wiraperdana/herdr-file-viewer`. Or by hand:
@@ -23,7 +25,11 @@ herdr-app do tab.new '{"name":"notes.md","mod":"file-viewer","props":{"path":"/a
 
 From another mod: `run("tab.new", { name, mod: "file-viewer", props: { path, on } })`, where `on` is the machine name or null.
 
-Tests for the pure logic: `node --test tests/lib.test.mjs` (Node 18 or newer).
+Run the tests with Node 18 or newer. The loader supplies the Herdr host APIs for viewer tests:
+
+```sh
+node --experimental-loader ./tests/fixtures/herdr-loader.mjs --test tests/*.test.mjs
+```
 
 See [RECIPE.md](RECIPE.md) for how it is built and what to adapt.
 

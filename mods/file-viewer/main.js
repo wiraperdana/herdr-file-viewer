@@ -3,7 +3,7 @@
 // Open in default app and Show in Finder.
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView } from "gpui-base";
-import { readTextFile, writeTextFile, notify, theme, settings, props, shared, setShared, exec, home, appHome, run, nextCommand, openOverlay, closeOverlay } from "herdr";
+import { readTextFile, writeTextFile, notify, theme, settings, props, focused, shared, setShared, exec, home, appHome, run, nextCommand, openOverlay, closeOverlay } from "herdr";
 import { canSaveRemote, saveRemote, uploadFile, localHash } from "./remote-save.js";
 import { groupOf, actionsFor, pickMode, extOf, cacheName, conflictName } from "./lib.js";
 
@@ -24,6 +24,8 @@ function sizeLabel(n) {
 }
 
 export default class Viewer extends View {
+  revision = 0;
+
   init(_props, cx) {
     const p = props() ?? {};
     if (p.menu || p.confirm) { this.menu = p; this.handle = cx.focus_handle(); this.handle.focus(); this.at = 0; return; }
@@ -34,7 +36,10 @@ export default class Viewer extends View {
     if (this.path) this.load(cx);
     // Shortcuts and menu choices arrive as commands; Herdr delivers them to the focused copy only.
     cx.spawn(async cx => { for (;;) { this.command(await nextCommand(), cx); cx.notify(); } });
-    cx.timer.every(3000, () => this.saveDraft());
+    this.timer = cx.timer.every(3000, cx => {
+      this.saveDraft();
+      if (this.actions?.raw && !this.closed) cx.spawn(cx => this.pollText(cx));
+    });
   }
 
   command(c, cx) {
@@ -44,7 +49,10 @@ export default class Viewer extends View {
     else if (c === "close") this.askClose(cx);
     else if (c === "edit") this.startEdit(this.text, cx);
     else if (c === "save") this.save(cx);
-    else if (c === "close-save") this.save(cx).then(r => { if (r === "saved") run("tab.close"); });
+    else if (c === "close-save") {
+      const id = this.editTab;
+      this.save(cx).then(r => { if (!this.closed && r === "saved" && id) run("tab.close", { id }); });
+    }
     else if (c === "reload") this.reload(cx);
     else if (c === "zoom-in") { if (this.img) this.setZoom(this.scale() * 1.25, cx); }
     else if (c === "zoom-out") { if (this.img) this.setZoom(this.scale() / 1.25, cx); }
@@ -55,7 +63,73 @@ export default class Viewer extends View {
 
   // Herdr calls a view's close() itself when its tab closes, so the name close is taken.
   // Ours must not run tab.close there, or a second tab.close hits the last tab and asks to close the space.
-  close() { this.saveDraft(); }
+  close() {
+    this.closed = true;
+    this.timer?.cancel();
+    this.saveDraft();
+  }
+
+  // watchFolder is local-only. Compare the contents on the machine this tab opened.
+  async pollText(cx) {
+    if (this.polling || this.writing || this.closed || !this.actions?.raw) return;
+    this.polling = true;
+    const revision = this.revision;
+    try {
+      let disk;
+      try { disk = await readTextFile(this.path, { on: this.on }); }
+      catch { return; } // Keep the buffer on a transient read failure and retry next time.
+      if (this.closed || revision !== this.revision) return;
+      const previous = this.banner?.kind;
+      if (disk === null || disk.includes("\0")) {
+        const kind = disk === null ? "gone" : "binary";
+        if (previous !== "draft" && previous !== kind) {
+          this.banner = { kind };
+          cx.notify();
+        }
+        return;
+      }
+      const buffer = this.editCode?.value();
+      const edited = buffer !== undefined && buffer !== this.original;
+      if (disk !== this.original && edited && disk !== buffer) {
+        if (previous !== "conflict") {
+          this.banner = { kind: "conflict" };
+          cx.notify();
+        }
+        return;
+      }
+      const clear = ["gone", "binary", "conflict"].includes(previous);
+      if (clear) this.banner = null;
+      if (disk === this.original) {
+        if (clear) cx.notify();
+        return;
+      }
+      this.applyDiskText(disk);
+      if (edited) { this.setDirty(false); this.dropDraft(); }
+      cx.notify();
+    } finally {
+      this.polling = false;
+    }
+  }
+
+  applyDiskText(disk) {
+    this.text = this.original = disk;
+    this.tooLarge = disk.length > LIMIT;
+    this.actions = actionsFor(this.group, { remote: Boolean(this.on), tooLarge: this.tooLarge, remoteWritable: this.remoteWritable });
+    if (this.editCode && !this.actions.edit) {
+      this.editCode.release();
+      this.editCode = null;
+      if (this.mode === "edit") this.mode = "raw";
+    }
+    // Update in place to keep the view mode, selection and keyboard focus.
+    const update = (editor, value) => {
+      if (!editor || editor.value() === value) return;
+      const { start, end } = editor.selected_range();
+      editor.set_value(value);
+      editor.set_selected_range({ start: Math.min(start, value.length), end: Math.min(end, value.length) });
+    };
+    update(this.code, this.tooLarge ? disk.slice(0, LIMIT) + "\n… (file truncated)" : disk);
+    update(this.editCode, disk);
+  }
 
   askClose(_cx) {
     if (!this.dirty) { run("tab.close"); return; }
@@ -76,17 +150,23 @@ export default class Viewer extends View {
   }
 
   setDirty(dirty) {
-    if (this.dirty === dirty) return;
+    if (Boolean(this.dirty) === dirty) return;
     this.dirty = dirty;
-    run("tab.rename", { name: dirty ? `● ${this.name}` : this.name });
+    if (this.editTab) run("tab.rename", { id: this.editTab, name: dirty ? `● ${this.name}` : this.name });
   }
 
   // Edit is a writable editor over `value`; it is never remembered as the file type's mode.
   startEdit(value, cx) {
     if (!this.actions?.edit || this.mode === "edit") return;
     if (this.banner?.kind === "draft" && value !== shared(DRAFTS_KEY)?.[this.draftKey()]?.text) return;   // restore or discard the draft first
+    this.editTab = focused()?.tab;
+    if (this.editCode) {
+      this.mode = "edit";
+      this.editCode.focus();
+      cx?.notify();
+      return;
+    }
     const t = theme();
-    this.editCode?.release();
     this.editCode = EditorState.new({ language: LANG[this.ext] ?? (this.ext || "txt"), value: value ?? "",
       syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
     this.editCode.on("change", (_e, cx) => { this.setDirty(this.editCode.value() !== this.original); cx.notify(); });
@@ -104,7 +184,9 @@ export default class Viewer extends View {
 
   // Saves only if the file still holds what was read; otherwise shows the conflict banner.
   async save(cx) {
-    if (this.mode !== "edit" || !this.editCode) return "error";
+    if (this.writing || this.mode !== "edit" || !this.editCode) return "error";
+    this.writing = true;
+    ++this.revision;
     const text = this.editCode.value();
     try {
       await this.write(this.path, text, this.original);
@@ -112,16 +194,22 @@ export default class Viewer extends View {
       // Only a real outside change is a conflict. Any other failure keeps the editor and the draft.
       let now = null;
       try { now = await readTextFile(this.path, { on: this.on }); } catch {}
+      if (this.closed) return "error";
       if (now === null) this.banner = { kind: "gone" };
       else if (now !== this.original) this.banner = { kind: "conflict" };
       else this.banner = { kind: "error", reason: String(e?.message ?? e ?? "") };
       cx?.notify();
       return now !== null && now === this.original ? "error" : "conflict";
+    } finally {
+      this.writing = false;
     }
+    if (this.closed) return "saved";
     this.text = this.original = text; this.banner = null;
-    this.buildCode(); this.setDirty(false); this.dropDraft();
+    this.buildCode();
+    this.setDirty(Boolean(this.editCode && this.editCode.value() !== text));
+    if (this.dirty) this.saveDraft(); else this.dropDraft();
     cx?.notify();
-    return "saved";
+    return this.dirty ? "changed" : "saved";
   }
 
   // Local files use Herdr's check-and-write; remote ones use remote-save.js.
@@ -133,11 +221,22 @@ export default class Viewer extends View {
   }
 
   async reload(cx) {
+    if (this.writing) return;
+    const revision = ++this.revision;
+    const before = this.editCode?.value();
     let text = null;
-    try { text = await readTextFile(this.path, { on: this.on }); } catch {}
+    try { text = await readTextFile(this.path, { on: this.on }); } catch { return; }
+    if (this.closed || revision !== this.revision || this.editCode?.value() !== before) return;
+    ++this.revision;
+    if (text === null || text.includes("\0")) {
+      this.banner = { kind: text === null ? "gone" : "binary" };
+      cx?.notify();
+      return;
+    }
     this.banner = null;
-    if (text === null) { this.error = "This file is no longer available"; this.stopEdit(cx); return; }
-    this.text = this.original = text; this.buildCode(); this.stopEdit(cx);
+    this.stopEdit(cx);
+    this.applyDiskText(text);
+    cx?.notify();
   }
 
   async saveAsConflict(cx) {
@@ -152,7 +251,7 @@ export default class Viewer extends View {
     try {
       await this.write(`${dir}/${name}`, text, null);
       notify({ title: `Your edits were saved as ${name}` });
-      await this.reload(cx);
+      if (!this.closed && this.editCode?.value() === text) await this.reload(cx);
     } catch { notify({ title: "Could not save the conflict file" }); }
   }
 
@@ -424,13 +523,14 @@ export default class Viewer extends View {
       .hover(s => s.bg(t.hover)).on_click((_e, cx) => fn(cx)).child(label);
     const msg = b.kind === "conflict" ? "This file changed on disk since you opened it."
       : b.kind === "gone" ? "This file is no longer available."
+      : b.kind === "binary" ? "This file now contains binary data. Showing the last text version."
       : b.kind === "error" ? `Could not save this file${b.reason === "unsupported" ? ": this machine can't save remotely" : b.reason && b.reason !== "error" ? `: ${b.reason}` : ""}. Your edits are still here.`
       : `You have unsaved changes to this file from ${new Date(b.at).toLocaleString()}.`;
     return h_flex().flex_none().px(12).py(8).gap(8).items_center().bg(t.hover).border_b(1).border_color(t.border).text_size(12)
       .child(div().flex_1().child(msg))
       .when(b.kind === "conflict", el => el.child(btn("b-reload", "Reload", cx => this.reload(cx))))
       .when(b.kind === "error", el => el.child(btn("b-dismiss", "Dismiss", cx => { this.banner = null; cx.notify(); })))
-      .when(b.kind === "conflict" || b.kind === "gone", el => el.child(btn("b-conflict", "Save as conflict file", cx => this.saveAsConflict(cx))))
+      .when(Boolean(this.editCode) && ["conflict", "gone", "binary"].includes(b.kind), el => el.child(btn("b-conflict", "Save as conflict file", cx => this.saveAsConflict(cx))))
       .when(b.kind === "draft", el => el.child(btn("b-restore", "Restore", cx => this.restoreDraft(cx)))
         .child(btn("b-drop", "Discard", cx => { this.dropDraft(); this.banner = null; cx.notify(); })));
   }
